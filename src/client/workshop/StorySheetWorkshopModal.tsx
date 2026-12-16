@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PanelProps } from '../scratch/LearningCoach.js';
+import { CSPACK_EXPORT_FILENAME, type AnimaticTextFilename } from '../store/studio-types.js';
 import { ComicEditor, download } from './ComicEditor.js';
+import { AnimaticStageCapture } from './AnimaticStageCapture.js';
+import { AlbumVisualPlanner } from './AlbumVisualPlanner.js';
 import { alignBpmTimeline, estimateBpmFromMp3, estimateBpmFromPcmMono, estimateBpmFromWav,
   parseBeatGridJson, timelineFiles, type Timeline } from '../../shared/bpm-analyzer.js';
 import { resolveHardwareTierId } from '../../compiler/presets.js';
 
 const split=(s:string)=>s.split(/[,，\n]/).map(t=>t.trim()).filter(Boolean);
-const pages=['角色原画设定卡','漫格对白','BPM 卡点'];
+const pages=['角色原画设定卡','漫格对白','BPM 卡点','专辑套图预览'];
 async function measure(file:File){
   const bytes=await file.arrayBuffer();
   if(typeof AudioContext!=='undefined'){
@@ -25,8 +28,79 @@ async function measure(file:File){
   return (/\.wav$/i.test(file.name)?estimateBpmFromWav:estimateBpmFromMp3)(new Uint8Array(bytes));
 }
 
+function CspackDownloadPanel({store, snapshot}:PanelProps) {
+  type Preview = Awaited<ReturnType<typeof store.reviewCspackExport>>;
+  type Session = { controller: AbortController; preview?: Preview; confirming: boolean };
+  const session = useRef<Session|null>(null);
+  const [phase, setPhase] = useState<'idle'|'checking'|'review'|'sending'|'sent'|'failed'>('idle');
+  const [scope, setScope] = useState<Preview['scope']>();
+  const available = store.hasCspackExport;
+
+  function clear() {
+    session.current?.controller.abort();
+    session.current = null;
+  }
+  useEffect(() => {
+    clear();
+    setScope(undefined);
+    setPhase('idle');
+    return clear;
+  }, [store, snapshot.workspace, snapshot.storyboard, snapshot.hostWorkspaceRevision, snapshot.localWorkspaceVersion, available]);
+
+  const current = (item:Session) => session.current === item && !item.controller.signal.aborted;
+  function abandon() { clear(); setScope(undefined); setPhase('idle'); }
+  function prepare() {
+    if (!available || session.current) return;
+    const item: Session = { controller: new AbortController(), confirming: false };
+    session.current = item;
+    setPhase('checking');
+    void store.reviewCspackExport(item.controller.signal).then(preview => {
+      if (!current(item)) return;
+      item.preview = preview;
+      setScope(preview.scope);
+      setPhase('review');
+    }).catch(() => {
+      if (current(item)) { clear(); setScope(undefined); setPhase('failed'); }
+    });
+  }
+  function confirm() {
+    const item = session.current, preview = item?.preview;
+    if (!item || !preview || item.confirming || !current(item)) return;
+    item.confirming = true;
+    setPhase('sending');
+    void store.confirmCspackDownload(preview, true, item.controller.signal).then(bytes => {
+      if (!current(item)) return;
+      download(CSPACK_EXPORT_FILENAME, new Blob([bytes], {type:'application/zip'}));
+      clear();
+      setScope(undefined);
+      setPhase('sent');
+    }).catch(() => {
+      if (current(item)) { clear(); setScope(undefined); setPhase('failed'); }
+    });
+  }
+
+  const active = snapshot.storyboard?.tabs.find(t=>t.tabId===snapshot.storyboard?.activeTabId);
+  const status = phase==='checking'?'正在核对当前画布…':phase==='sending'?'正在验证下载字节…':
+    phase==='sent'?'已发起配方包下载。':phase==='failed'?'配方包核对失败或已失效，未下载。':null;
+  return <section aria-label="当前画布配方包" data-cspack-action={available?phase:'unavailable'}>
+    <h3>当前画布配方包</h3>
+    {available ? <>
+      <p>只下载当前画布的一份内置配方，包含提示词和积木设置。不包含图片、权重或本地路径，不会启动任务。</p>
+      {(phase==='idle'||phase==='sent'||phase==='failed') &&
+        <button type="button" data-cspack-prepare onClick={prepare} disabled={!active}>核对当前画布</button>}
+      {scope && phase==='review' && <p data-cspack-scope>当前分镜 {active?.titleZh} · 画布版本 {scope.workspaceRevision} · 1 份配方（先审后跑）</p>}
+      {scope && phase==='review' &&
+        <button type="button" data-cspack-confirm onClick={confirm}>确认下载 .cspack.zip</button>}
+      {(phase==='checking'||phase==='review'||phase==='sending') &&
+        <button type="button" data-cspack-cancel onClick={abandon}>取消配方包下载</button>}
+      {status && <output aria-live="polite" data-cspack-status>{status}</output>}
+    </> : <p>配方包下载仅在支持完整性校验的同源网页工作台可用。</p>}
+  </section>;
+}
+
 export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {close:()=>void}){
   const dialog=useRef<HTMLDialogElement>(null);
+  const animaticExport=useRef<AbortController|null>(null);
   const [page,go]=useState(0);
   const [busy,setBusy]=useState(false);
   const [status,report]=useState('');
@@ -49,7 +123,7 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
     const el=dialog.current!;
     el.showModal();
     el.querySelector<HTMLButtonElement>('nav button')?.focus();
-    return ()=>el.close();
+    return ()=>{animaticExport.current?.abort();el.close();};
   },[]);
   async function run(fn:()=>Promise<void>){
     setBusy(true);report('');
@@ -89,11 +163,35 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
       tier:resolveHardwareTierId(workspace.blocks[workspace.rootHatId]?.params.tier,'balanced_864p')
     })),timing);
   }
+  const canExport=store.hasAnimaticTextExport && selected.length>0 && selected.every(t=>t.status==='succeeded' && !!t.lastGalleryEntryId);
+  function downloadAnimatic(file:AnimaticTextFilename){
+    if(!canExport || animaticExport.current) return;
+    const pending=new AbortController();
+    animaticExport.current=pending;
+    void run(async()=>{
+      try {
+        if(sig!=='4/4'&&sig!=='3/4'&&sig!=='6/8') throw new Error('分镜拍号无效。');
+        // The Host will not accept a beat-grid and a manual clock in one request.
+        const clock=grid?{beatGridJson:grid}:{bpm,timeSignature:sig} as const;
+        const counts=values.length>1?{shotBeats:values}:values.length===1?{beatsPerShot:values[0]}:{};
+        const files=await store.requestAnimaticText({tabIds:selected.map(tab=>tab.tabId),fps,...clock,...counts},pending.signal);
+        if(pending.signal.aborted||animaticExport.current!==pending) return;
+        const mime=file.endsWith('.json')?'application/json':file.endsWith('.csv')?'text/csv':'text/plain';
+        download(file,files[file],mime);
+        report('已下载 '+file);
+      }catch(error){
+        if(!pending.signal.aborted) throw error;
+      }finally{
+        if(animaticExport.current===pending) animaticExport.current=null;
+      }
+    });
+  }
   return <dialog ref={dialog} aria-label="设定卡与漫格卡点" className="cs-w4 cs-workshop" onCancel={close}>
     <header className="cs-sheet-row"><strong>设定卡与漫格卡点</strong><button onClick={close}>关闭</button></header>
     <nav className="cs-sheet-row">{pages.map((label,i)=><button key={i} ref={el=>el?.toggleAttribute('autofocus',i===0)}
       aria-pressed={page===i} onClick={()=>{go(i);report('');}}>{label}</button>)}</nav>
-    <fieldset disabled={busy}>
+    <CspackDownloadPanel store={store} snapshot={snapshot}/>
+    <fieldset disabled={busy||page===3} hidden={page===3} style={page===3?{display:'none'}:undefined}>
       <details><summary>已选 {selected.length} 镜 · 可用成图 {finished.length} 张</summary>
         {tabs?.map(t=><label key={t.tabId}><input type="checkbox" checked={ids.includes(t.tabId)}
           onChange={e=>select(e.target.checked?[...ids,t.tabId]:ids.filter(id=>id!==t.tabId))}/>
@@ -147,12 +245,29 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
             <button className="cs-primary" disabled={!selected.length} onClick={()=>execute('align-bpm-timeline',
               {...timing,tabIds:selected.map(t=>t.tabId),applyToTabs:true})}>回写待审分镜并导出</button>
           </div>
+          <div className="cs-sheet-row" aria-label="Animatic 文本导出">
+            <button type="button" data-animatic-file="animatic.json" disabled={!canExport}
+              onClick={()=>downloadAnimatic('animatic.json')}>下载 Animatic JSON</button>
+            <details>
+              <summary>其他文本格式</summary>
+              <button type="button" data-animatic-file="timeline.json" disabled={!canExport}
+                onClick={()=>downloadAnimatic('timeline.json')}>时间轴 JSON</button>
+              <button type="button" data-animatic-file="timeline.srt" disabled={!canExport}
+                onClick={()=>downloadAnimatic('timeline.srt')}>SRT</button>
+              <button type="button" data-animatic-file="timeline.csv" disabled={!canExport}
+                onClick={()=>downloadAnimatic('timeline.csv')}>CSV</button>
+            </details>
+          </div>
+          <p>上述按钮仅导出文本。请选择已有完成成图的分镜。</p>
         </section>
+        <AnimaticStageCapture store={store} snapshot={snapshot} shots={selected} timing={{ bpm, signature: sig, fps, counts: beats, grid }}/>
         <section><h3>剪辑场记 · 4k+1 帧</h3>
           {timeline.map(t=><p key={t.tabId} className="cs-mono">{t.shotCode} · {t.startSec.toFixed(3)} – {t.endSec.toFixed(3)} s · {t.frameCount} 帧</p>)}
         </section>
       </div>}
     </fieldset>
-    <output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>
+    {page===3?<AlbumVisualPlanner
+      key={JSON.stringify([snapshot.workspace.workspaceId, snapshot.storyboard?.activeTabId])}
+      store={store} snapshot={snapshot} existingTabs={tabs?.length} openedBeatGrid={grid}/>:<output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>}
   </dialog>;
 }

@@ -1,3 +1,8 @@
+import { EP_DESCRIPTOR_MAX_BYTES, type EpDescriptorFormat } from '../../shared/ep-visual-plan.js';
+import type { StoryboardState } from '../../shared/types.js';
+import type { CspackExportReview, EpDraftReceipt, EpDraftReview } from './studio-types.js';
+import { cspackEndpoint } from './cspack-transport.js';
+import { epEndpoint } from './ep-draft-transport.js';
 import { macroInstance, unpackMacroGroupInWorkspace } from '../../compiler/macro-expander.js';
 import { canApplySanitizedWorkflow, inspectAndSanitizeWildWorkflow } from '../../compiler/index.js';
 import {
@@ -32,7 +37,7 @@ import type {
   ConfigureLiveSketchRequest, LiveSketchMode, LiveSketchResult, LiveSketchState,
   OfferLiveSketchFrameRequest, OfferLiveSketchFrameResult,
 } from '../../shared/live-sketch-types.js';
-import type { IdlePolicyView } from './studio-types.js';
+import type { AnimaticTextOptions, IdlePolicyView } from './studio-types.js';
 import * as workspaceOps from './workspace-ops.js';
 import { GalleryStore } from './gallery-store.js';
 import { makeWorkflowDoctorUpload, workflowDoctorTextFits, WORKFLOW_DOCTOR_SOURCE_TTL_MS,
@@ -43,6 +48,9 @@ export * from './host-transport.js';
 export { LEARNING_MODE_STORAGE_KEY } from './studio-defaults.js';
 export { applyInpaintRefineIntentHints } from './refine-hints.js';
 export { reconcileWorkspaceEditsFromBaseline } from './workspace-reconcile.js';
+
+export type EpDraftPreview = Omit<EpDraftReview, 'ticket'>;
+export type CspackPreview = Omit<CspackExportReview, 'ticket'>;
 
 interface WorkflowDoctorOrigin {
   readonly epoch: number;
@@ -295,7 +303,181 @@ export class StudioStore extends GalleryStore {
   }
 
   private healthPending=false;
+  get hasAnimaticTextExport(): boolean {
+    return typeof this.transport.exportAnimaticText === 'function';
+  }
+
+  async requestAnimaticText(options: AnimaticTextOptions, signal: AbortSignal) {
+    const send = this.transport.exportAnimaticText;
+    if (!send) throw new Error('当前宿主不支持 Animatic 文本导出。');
+    const { workspace, storyboard, syncedBaselineRevision: revision } = this;
+    const stable = () => revision > 0 && this.syncedBaselineRevision === revision && this.hostWorkspaceRevision === revision &&
+      this.workspace === workspace && this.storyboard === storyboard && !this.conflictDraft && !this.syncTimer &&
+      !this.pendingWorkspaceSyncCount && !this.hasUncommittedLocalWorkspaceEdits();
+    if (!storyboard || !stable() || !storyboard.tabs.some(tab =>
+      tab.tabId === storyboard.activeTabId && tab.workspace.workspaceId === workspace.workspaceId)) {
+      throw new Error('当前分镜未同步，请确认画布状态后再导出。');
+    }
+    const tabs = [...options.tabIds];
+    if (!tabs.length || tabs.length > 24 || new Set(tabs).size !== tabs.length || tabs.some(id =>
+      !storyboard.tabs.some(tab => tab.tabId === id && tab.status === 'succeeded' && tab.lastGalleryEntryId))) {
+      throw new Error('请选择已有完成成图的分镜。');
+    }
+    signal.throwIfAborted();
+    const files = await send.call(this.transport, {
+      ...options, tabIds: tabs, workspaceId: workspace.workspaceId, workspaceRevision: revision,
+    }, signal);
+    signal.throwIfAborted();
+    if (!stable()) throw new Error('导出期间分镜已变化，请重新选择；未下载文件。');
+    return files;
+  }
+
+  // This is independent of the existing EP draft and single-recipe actions.
+  private cspackBusy = false;
+  private readonly cspackReviews = new WeakMap<CspackPreview, { ticket: string; valid(): boolean }>();
+
+  get hasCspackExport(): boolean {
+    return !this.epClosed && !!cspackEndpoint(this.getRuntimeBridge()) &&
+      !!this.transport.prepareCspackExport && !!this.transport.confirmCspackExport;
+  }
+
+  async reviewCspackExport(signal: AbortSignal): Promise<CspackPreview> {
+    const send = this.transport.prepareCspackExport;
+    const { workspace, storyboard: board, syncedBaselineRevision: workspaceRevision,
+      localWorkspaceVersion: version, localUserEditSeq: edit } = this;
+    const valid = () => !signal.aborted && this.hasCspackExport && this.workspace === workspace &&
+      this.storyboard === board && this.localWorkspaceVersion === version && this.localUserEditSeq === edit &&
+      workspaceRevision > 0 && this.syncedBaselineRevision === workspaceRevision &&
+      this.hostWorkspaceRevision === workspaceRevision && !this.conflictDraft && !this.syncTimer &&
+      !this.pendingWorkspaceSyncCount && !this.hasUncommittedLocalWorkspaceEdits();
+    const stale = '画布或分镜未同步，请重新核对。';
+    if (!send || !board || !valid() || this.storyboardBusy || this.cspackBusy) throw new Error(stale);
+    const active = board.tabs.filter(t => t.tabId === board.activeTabId);
+    const owned = board.tabs.filter(t => t.workspace.workspaceId === workspace.workspaceId);
+    if (active.length !== 1 || owned.length !== 1 || active[0] !== owned[0]) throw new Error(stale);
+    const scope = { workspaceId: workspace.workspaceId, workspaceRevision, activeTabId: board.activeTabId };
+    const issued = this.now();
+    this.cspackBusy = true;
+    try {
+      const r = await send.call(this.transport, scope, signal);
+      const now = this.now();
+      if (!valid() || now < issued || now >= r.expiresAt || r.expiresAt > now + 60_000 ||
+          r.count !== 1 || r.scope.workspaceId !== scope.workspaceId || r.scope.workspaceRevision !== workspaceRevision ||
+          r.scope.activeTabId !== scope.activeTabId) throw new Error(stale);
+      const preview = Object.freeze({ count: 1, scope: Object.freeze(scope), expiresAt: r.expiresAt }) satisfies CspackPreview;
+      this.cspackReviews.set(preview, { ticket: r.ticket,
+        valid: () => valid() && this.now() >= issued && this.now() < preview.expiresAt });
+      signal.addEventListener('abort', () => this.cspackReviews.delete(preview), { once: true });
+      return preview;
+    } finally { this.cspackBusy = false; }
+  }
+
+  async confirmCspackDownload(preview: CspackPreview, confirmed: true, signal: AbortSignal) {
+    const send = this.transport.confirmCspackExport;
+    const proof = this.cspackReviews.get(preview);
+    this.cspackReviews.delete(preview); // No retry, even if the response disappears.
+    const stale = '配方包核对已失效，未下载文件。';
+    if (confirmed !== true || !proof?.valid() || !send || signal.aborted || this.storyboardBusy || this.cspackBusy) {
+      throw new Error(stale);
+    }
+    this.cspackBusy = true;
+    try {
+      const data = await send.call(this.transport, proof.ticket, signal);
+      if (!proof.valid() || signal.aborted) throw new Error(stale);
+      return data;
+    } finally { this.cspackBusy = false; }
+  }
+
   private storyboardBusy = false;
+  // Never put tickets, source bytes or descriptor claims in the store snapshot.
+  private epClosed = false;
+  private readonly epReviews = new WeakMap<EpDraftPreview, {
+    ticket: string; issued: number; board: StoryboardState;
+    usable: () => boolean; sameCanvas: () => boolean;
+  }>();
+
+  get hasEpDraftReview(): boolean {
+    return !this.epClosed && !!epEndpoint(this.getRuntimeBridge()) && !!this.transport.prepareEpDrafts &&
+      !!this.transport.confirmEpDrafts && !!this.transport.storyboard;
+  }
+
+  async requestEpDraftReview(bytes: Uint8Array, format: EpDescriptorFormat, signal: AbortSignal): Promise<EpDraftPreview> {
+    const send = this.transport.prepareEpDrafts;
+    const { workspace, storyboard: board, syncedBaselineRevision: revision, localWorkspaceVersion: version } = this;
+    const edit = this.localUserEditSeq;
+    const sameCanvas = () => this.hasEpDraftReview && this.workspace === workspace && version === this.localWorkspaceVersion &&
+      edit === this.localUserEditSeq && revision > 0 && revision === this.hostWorkspaceRevision &&
+      revision === this.syncedBaselineRevision && !this.conflictDraft && !this.syncTimer &&
+      !this.pendingWorkspaceSyncCount && !this.hasUncommittedLocalWorkspaceEdits();
+    const usable = () => !signal.aborted && sameCanvas() && this.storyboard === board;
+    // Unlike generic board operations, preparation cannot flush pending edits or activate a tab.
+    if (!send || this.storyboardBusy || !board || !usable() || !bytes.length || bytes.length > EP_DESCRIPTOR_MAX_BYTES ||
+        !board.tabs.some(tab => tab.tabId === board.activeTabId && tab.workspace.workspaceId === workspace.workspaceId)) {
+      throw new Error('请先同步当前画布和分镜。');
+    }
+    let raw = '';
+    for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    const issued = this.now();
+    this.storyboardBusy = true;
+    try {
+      const { ticket, ...details } = await send.call(this.transport, {
+        format, descriptorBase64: btoa(raw), workspaceId: workspace.workspaceId,
+        workspaceRevision: revision, activeTabId: board.activeTabId,
+      }, signal);
+      const { scope, expiresAt } = details, now = this.now();
+      if (!usable() || scope.workspaceId !== workspace.workspaceId || scope.workspaceRevision !== revision ||
+          scope.activeTabId !== board.activeTabId || scope.existingTabs !== board.tabs.length ||
+          !(now >= issued && now < expiresAt && expiresAt - now <= 120_000)) {
+        throw new Error('核对期间分镜或时钟已变化。');
+      }
+      const review = Object.freeze(details);
+      this.epReviews.set(review, { ticket, issued, board, sameCanvas, usable });
+      signal.addEventListener('abort', () => this.epReviews.delete(review), { once: true });
+      return review;
+    } finally { this.storyboardBusy = false; }
+  }
+
+  epReviewTimeLeft(review: EpDraftPreview): number {
+    const proof = this.epReviews.get(review), now = this.now();
+    return proof?.usable() && now >= proof.issued && now < review.expiresAt ? review.expiresAt - now : 0;
+  }
+
+  async confirmEpDraftReview(review: EpDraftPreview, confirmed: true): Promise<'stale' | 'created' | 'unknown'> {
+    const proof = this.epReviews.get(review), send = this.transport.confirmEpDrafts, list = this.transport.storyboard;
+    const valid = confirmed === true && !this.storyboardBusy && this.epReviewTimeLeft(review) > 0;
+    this.epReviews.delete(review); // Fail closed on a double click, rejection, timeout or lost reply.
+    if (!valid || !proof || !send || !list) return 'stale';
+    const { board, sameCanvas } = proof, { activeTabId, workspaceId } = review.scope;
+    this.storyboardBusy = true;
+    try {
+      let receipt: EpDraftReceipt | undefined;
+      try { receipt = await send.call(this.transport, proof.ticket); } catch { /* Never retry the POST. */ }
+      // An authoritative SSE may already have won. Never overwrite a newer board with an older GET.
+      if (sameCanvas() && this.storyboard === board) {
+        const fresh = await list.call(this.transport, 'list', { epDraftRefresh: true });
+        if (sameCanvas() && this.storyboard === board && fresh.ok && fresh.activeTabId === activeTabId &&
+            Array.isArray(fresh.tabs) && fresh.tabs.length <= 24 &&
+            fresh.tabs.some(tab => tab.tabId === activeTabId && tab.workspace.workspaceId === workspaceId) &&
+            board.tabs.every((tab, index) => fresh.tabs?.[index]?.tabId === tab.tabId)) {
+          this.storyboard = { activeTabId, tabs: fresh.tabs };
+          this.emit();
+        }
+      }
+      const current = this.storyboard;
+      if (!sameCanvas() || !current || current.activeTabId !== activeTabId || receipt?.activeTabId !== activeTabId ||
+          receipt.createdTabIds.length !== review.count || current.tabs.length !== board.tabs.length + review.count ||
+          !board.tabs.every((tab, index) => current.tabs[index]?.tabId === tab.tabId)) return 'unknown';
+      const created = receipt.createdTabIds;
+      return review.rows.every((row, index) => {
+        const tab = current.tabs[board.tabs.length + index];
+        return tab && tab.tabId === created[index] && tab.shotCode === 'Tab ' + row.slot && tab.titleZh === row.title &&
+          tab.workspace.gateMode === 'review_first' && tab.status === 'draft' && !tab.lastJobId && !tab.lastGalleryEntryId;
+      }) ? 'created' : 'unknown';
+    } catch { return 'unknown'; }
+    finally { this.storyboardBusy = false; }
+  }
+
+
   async manageStoryboard(route: Parameters<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>[0],
     body: Record<string,unknown> = {},
     onResult?:(result:Awaited<ReturnType<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>>)=>void) {
@@ -1577,6 +1759,7 @@ export class StudioStore extends GalleryStore {
 
   dispose(): void {
     this.sketchListeners.clear();
+    this.epClosed = true;
     this.workflowDoctorDisposed = true;
     this.invalidateWorkflowDoctorIntake();
     this.closeEventStream?.();
